@@ -1,0 +1,20 @@
+# Runtime databases & sensitive local state
+data/mingyue.db*
+data/.session_token
+data/mingyue.local.json
+!data/mingyue.local.example.json
+data/models/
+data/audit*.log*
+data/audit*.jsonl
+data/_smoke_test*
+data/_bench_corpus*
+data/*.out.log
+data/*.err.log
+data/smoke_corpus/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env

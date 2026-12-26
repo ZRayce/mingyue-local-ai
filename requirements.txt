@@ -1,0 +1,14 @@
+# Mingyue (明月) — Minimal, pinned, lightweight dependencies (8GB RAM friendly)
+fastapi==0.136.1
+uvicorn==0.46.0
+pydantic==2.13.4
+pydantic-settings==2.14.2
+httpx==0.28.1
+numpy==2.5.1
+onnxruntime==1.27.0
+tokenizers==0.22.0
+sqlite-vec==0.1.9
+pypdf==7.4.2
+
+# Optional in-process GGUF backend (alternative to loopback Ollama):
+# llama-cpp-python==0.3.9
