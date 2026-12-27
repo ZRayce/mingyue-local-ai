@@ -18,6 +18,63 @@ logger = logging.getLogger("mingyue.retrieval")
 
 _FTS_RESERVED: frozenset[str] = frozenset({"and", "or", "not", "near"})
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+_CHITCHAT_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|thanks|thank\s+you|thx|ok|okay|got\s+it|cool|nice|"
+    r"great|sounds\s+good|bye|goodbye|good\s+(?:morning|afternoon|evening|night)|"
+    r"who\s+are\s+you|how\s+are\s+you|what\s+can\s+you\s+do|help|"
+    r"yes|no|sure|alright|continue|go\s+on|shorter|longer|repeat\s+that|"
+    r"summarize\s+that|explain\s+(?:more|that))[.!?,\s]*$",
+    flags=re.IGNORECASE,
+)
+_PERSONAL_STMT_RE = re.compile(
+    r"^(?:please\s+)?(?:remember(?:\s+that)?|note(?:\s+that)?|i\s+(?:prefer|use|like|dislike|love|hate|run)|my\s+(?:name|laptop|goal|project|os|ram)\b)",
+    flags=re.IGNORECASE,
+)
+_UPPER_ID_RE = re.compile(r"\b[A-Z]{2,}[0-9_A-Z]{2,}\b")
+_DOC_CUE_RE = re.compile(
+    r"(?:_[A-Za-z0-9]+|\.[a-z]{1,6}\b|"
+    r"\b(?:file|doc|docs|document|pdf|manual|notes?|code|script|repo|source|excerpt|token|beacon|checksum|function|class|config|architecture|readme)\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def _has_doc_cue(text: str) -> bool:
+    return bool(_DOC_CUE_RE.search(text) or _UPPER_ID_RE.search(text))
+
+
+def should_use_rag_auto(message: str, total_chunks: int) -> tuple[bool, str]:
+    """Fast deterministic adaptive RAG gate returning (should_search, reason)."""
+    if total_chunks <= 0:
+        return False, "empty_index"
+    text = message.strip()
+    if not text:
+        return False, "empty_query"
+    if _CHITCHAT_RE.match(text):
+        return False, "conversational"
+    if _PERSONAL_STMT_RE.match(text) and not _has_doc_cue(text):
+        return False, "personal_statement"
+    words = _TOKEN_RE.findall(text)
+    if len(words) <= 3 and not _has_doc_cue(text):
+        return False, "short_no_cue"
+    return True, "query_eligible"
+
+
+def has_relevant_hits(response: "RetrievalResponse", *, min_vec_similarity: float = 0.38) -> bool:
+    """Filter out weak irrelevant RAG hits so useless excerpts never inflate TTFT."""
+    if not response.chunks:
+        return False
+    if response.fts_hits > 0:
+        best_bm25 = min(
+            (c.bm25_score for c in response.chunks if c.bm25_score is not None),
+            default=0.0,
+        )
+        if best_bm25 <= -0.5:
+            return True
+    best_sim = max(
+        (c.vec_similarity for c in response.chunks if c.vec_similarity is not None),
+        default=-1.0,
+    )
+    return best_sim >= min_vec_similarity
 
 
 @dataclass(frozen=True, slots=True)

@@ -79,8 +79,13 @@ class PromptBudgeter:
         memory_block: str = "",
         retrieved_block: str = "",
     ) -> PreparedPrompt:
+        """Assemble prompt with byte-stable prefix for --cache-prompt KV reuse:
+        1. Static System Prompt (never changes)
+        2. Stable Local Memory block (changes only on consolidation)
+        3. Prior Conversation History (trimmed oldest-first only near n_ctx)
+        4. Per-turn Retrieved RAG Excerpts + Current User Message at the very end
+        """
         s = self._settings
-        # Keep the system prompt message byte-for-byte identical for KV-cache prefix reuse.
         messages: list[dict[str, str]] = [{"role": "system", "content": s.system_prompt}]
         system_tokens = self._counter(s.system_prompt) + 4
 
@@ -104,21 +109,23 @@ class PromptBudgeter:
             s.chunk_chars_per_token,
         )
         if clipped_retrieved:
-            ctx_msg = (
+            final_user_content = (
                 "Context excerpts (copy exact identifiers, codes, and values verbatim when present):\n\n"
-                f"{clipped_retrieved}"
+                f"{clipped_retrieved}\n\n"
+                f"Question: {user_message}"
             )
-            messages.append({"role": "system", "content": ctx_msg})
-            retrieved_tokens = self._counter(ctx_msg) + 4
+            retrieved_tokens = self._counter(clipped_retrieved) + 16
+            user_tokens = self._counter(user_message) + 4
+        else:
+            final_user_content = user_message
+            user_tokens = self._counter(user_message) + 4
 
-        user_tokens = self._counter(user_message) + 4
         max_prompt_tokens = s.n_ctx - s.generation_headroom_tokens
         available_for_history = min(
             s.history_token_budget,
             max(0, max_prompt_tokens - system_tokens - memory_tokens - retrieved_tokens - user_tokens),
         )
 
-        # Keep newest turns and drop oldest turns first when over budget.
         kept_reversed: list[dict[str, str]] = []
         used_history = 0
         for turn in reversed(history):
@@ -133,9 +140,12 @@ class PromptBudgeter:
             used_history += turn_tokens
 
         kept_history = list(reversed(kept_reversed))
-        trimmed_count = max(0, len([t for t in history if t.get("role") in {"user", "assistant"}]) - len(kept_history))
+        trimmed_count = max(
+            0,
+            len([t for t in history if t.get("role") in {"user", "assistant"}]) - len(kept_history),
+        )
         messages.extend(kept_history)
-        messages.append({"role": "user", "content": user_message})
+        messages.append({"role": "user", "content": final_user_content})
 
         total_prompt = system_tokens + memory_tokens + retrieved_tokens + used_history + user_tokens
         return PreparedPrompt(
@@ -169,6 +179,7 @@ class InferenceBackend(ABC):
         max_tokens: int | None = None,
         temperature: float | None = None,
         cancel_event: asyncio.Event | None = None,
+        timings_out: dict[str, object] | None = None,
     ) -> AsyncIterator[str]: ...
 
     @abstractmethod
@@ -262,7 +273,9 @@ class OllamaBackend(InferenceBackend):
         max_tokens: int | None = None,
         temperature: float | None = None,
         cancel_event: asyncio.Event | None = None,
+        timings_out: dict[str, object] | None = None,
     ) -> AsyncIterator[str]:
+        _ = timings_out
         client = self._get_client()
         options: dict[str, object] = {
             "num_ctx": self._settings.n_ctx,
@@ -432,7 +445,9 @@ class LlamaCppBackend(InferenceBackend):
         max_tokens: int | None = None,
         temperature: float | None = None,
         cancel_event: asyncio.Event | None = None,
+        timings_out: dict[str, object] | None = None,
     ) -> AsyncIterator[str]:
+        _ = timings_out
         self._ensure_loaded()
         assert self._llm is not None
 
@@ -601,6 +616,7 @@ class LlamaServerBackend(InferenceBackend):
         max_tokens: int | None = None,
         temperature: float | None = None,
         cancel_event: asyncio.Event | None = None,
+        timings_out: dict[str, object] | None = None,
     ) -> AsyncIterator[str]:
         client = self._get_client()
         body: dict[str, object] = {
@@ -616,34 +632,44 @@ class LlamaServerBackend(InferenceBackend):
         if max_tokens is not None and max_tokens > 0:
             body["max_tokens"] = max_tokens
 
+        resp: httpx.Response | None = None
         try:
-            async with client.stream("POST", "/v1/chat/completions", json=body) as resp:
-                if resp.status_code >= 400:
-                    err_text = (await resp.aread()).decode("utf-8", errors="replace")
-                    raise InferenceUnavailableError(
-                        f"llama-server returned HTTP {resp.status_code}: {err_text[:300]}"
-                    )
-                async for line in resp.aiter_lines():
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    if not line or not line.startswith("data:"):
-                        continue
-                    payload_str = line[5:].strip()
-                    if payload_str == "[DONE]":
-                        break
-                    data = json.loads(payload_str)
-                    choices = data.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    token = delta.get("content", "")
-                    if token:
-                        yield str(token)
+            req = client.build_request("POST", "/v1/chat/completions", json=body)
+            resp = await client.send(req, stream=True)
+            if resp.status_code >= 400:
+                err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                raise InferenceUnavailableError(
+                    f"llama-server returned HTTP {resp.status_code}: {err_text[:300]}"
+                )
+            async for line in resp.aiter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                data = json.loads(payload_str)
+                if timings_out is not None and isinstance(data.get("timings"), dict):
+                    timings_out.update(data["timings"])
+                choices = data.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                token = delta.get("content", "")
+                if token:
+                    yield str(token)
         except httpx.HTTPError as exc:
             raise InferenceUnavailableError(
                 f"Cannot reach loopback llama-server at {self._base_url}: {exc}. "
-                "Start it via .\\start_llama_server.ps1."
+                "Start it via .\\start_mingyue.ps1."
             ) from exc
+        finally:
+            if resp is not None:
+                try:
+                    await resp.aclose()
+                except Exception:
+                    pass
 
     async def generate_json(
         self,

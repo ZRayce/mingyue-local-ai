@@ -1,12 +1,15 @@
 {
+  "performance_profile": "eco",
   "allowed_ingest_roots": [
     "C:\\Users\\YOUR_USER\\Documents\\Notes",
     "C:\\Users\\YOUR_USER\\Projects\\my-repo"
   ],
   "gguf_model_path": "C:\\Users\\YOUR_USER\\Models\\qwen-1.5b-Q4_K_M.gguf",
   "gguf_sha256": "REPLACE_WITH_64_CHAR_LOWERCASE_SHA256_HEX_DIGEST",
-  "n_ctx": 3072,
+  "n_ctx": 2048,
+  "llama_ngl": 0,
   "embedding_batch_size": 6,
+  "embedder_idle_unload_s": 180.0,
   "consolidation_idle_delay_s": 25.0,
   "consolidation_min_free_ram_mb": 450
 }

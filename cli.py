@@ -1,4 +1,4 @@
-"""Lightweight zero-bloat terminal CLI for Mingyue (明月) over loopback HTTP/SSE."""
+"""Lightweight zero-bloat terminal CLI for Mingyue (明月) v1.1.0 over loopback HTTP/SSE."""
 
 from __future__ import annotations
 
@@ -6,11 +6,21 @@ import argparse
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+
+# Force UTF-8 on Windows PowerShell/CMD so 明月 and Unicode render cleanly.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 DEFAULT_TOKEN_PATH = Path(__file__).resolve().parent / "data" / ".session_token"
@@ -44,6 +54,14 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
+def _check_server_reachable(client: httpx.Client, base_url: str) -> bool:
+    try:
+        r = client.get(f"{base_url}/health", timeout=2.0)
+        return r.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
 def cmd_health(client: httpx.Client, base_url: str) -> None:
     resp = client.get(f"{base_url}/health")
     resp.raise_for_status()
@@ -52,7 +70,11 @@ def cmd_health(client: httpx.Client, base_url: str) -> None:
     sec = data["security"]
     emb = data["embeddings"]
     inf = data["inference"]
-    print(f"Mingyue {data['version']} | status={data['status']} | bind={data['bind']}")
+    tb = data.get("token_budgets", {})
+    print(
+        f"Mingyue v{data['version']} | profile={tb.get('profile', 'eco')} "
+        f"| status={data['status']} | bind={data['bind']} | n_ctx={tb.get('n_ctx')}"
+    )
     print(
         f"  Security : offline_env={sec['enforced']} | socket_guard={sec['outbound_network_guard_active']}"
     )
@@ -62,7 +84,10 @@ def cmd_health(client: httpx.Client, base_url: str) -> None:
         f"chunks={db['counts']['chunks']} vec={db['counts']['vec_chunks']} "
         f"memories={db['active_memories']}"
     )
-    print(f"  Embedder : available={emb['available']} | loaded={emb['loaded']}")
+    print(
+        f"  Embedder : available={emb['available']} | loaded={emb['loaded']} "
+        f"| idle_unloads={emb.get('idle_unloads', 0)}"
+    )
     print(
         f"  LLM      : backend={inf.get('backend')} | available={inf.get('available')} | "
         f"model={inf.get('configured_model')}"
@@ -121,7 +146,10 @@ def cmd_memory(client: httpx.Client, base_url: str, session_id: str) -> None:
         print("  (no active durable memories yet)")
         return
     for m in mems:
-        print(f"  - [#{m['id']} · {m['category']}] {m['memory_key']}: {m['content']} (conf={m['confidence']})")
+        print(
+            f"  - [#{m['id']} · {m['category']}] {m['memory_key']}: "
+            f"{m['content']} (conf={m['confidence']})"
+        )
 
 
 def cmd_delete_memory(client: httpx.Client, base_url: str, memory_id: int) -> None:
@@ -238,79 +266,162 @@ def _handle_cli_approval(
     print(f"  [{endpoint}d] {resp.json()}")
 
 
+class _StatusLine:
+    """Single-line live spinner/phase indicator cleared cleanly on first token."""
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._label = "Thinking"
+        self._t0 = time.perf_counter()
+        self._active = False
+        self._thread: threading.Thread | None = None
+        self._is_tty = sys.stdout.isatty()
+
+    def start(self, label: str = "Searching docs") -> None:
+        if not self._is_tty:
+            return
+        self._label = label
+        self._t0 = time.perf_counter()
+        self._active = True
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def set_label(self, label: str) -> None:
+        self._label = label
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            elapsed = time.perf_counter() - self._t0
+            sys.stdout.write(f"\r\x1b[K\x1b[2m[{self._label} {elapsed:.1f}s...]\x1b[0m")
+            sys.stdout.flush()
+            self._stop.wait(0.2)
+
+    def clear(self) -> None:
+        if not self._active:
+            return
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+        self._active = False
+        if self._is_tty:
+            sys.stdout.write("\r\x1b[K")
+            sys.stdout.flush()
+
+
 def cmd_chat(
     client: httpx.Client,
     base_url: str,
     session_id: str,
     message: str,
     *,
-    top_k: int = 5,
-    use_rag: bool = True,
+    top_k: int | None = None,
+    use_rag: str = "auto",
+    concise: bool = True,
     use_tools: bool = True,
 ) -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "session_id": session_id,
         "message": message,
-        "top_k": top_k,
         "use_rag": use_rag,
+        "concise": concise,
         "use_tools": use_tools,
         "stream": True,
     }
+    if top_k is not None:
+        payload["top_k"] = top_k
+
     meta: dict[str, Any] = {}
     done: dict[str, Any] = {}
     pending_approval: dict[str, Any] | None = None
-    with client.stream("POST", f"{base_url}/chat", json=payload, timeout=180.0) as resp:
-        resp.raise_for_status()
-        event_name = ""
-        for line in resp.iter_lines():
-            if line.startswith("event:"):
-                event_name = line[6:].strip()
-            elif line.startswith("data:"):
-                data = json.loads(line[5:].strip())
-                if event_name == "meta":
-                    meta = data
-                elif event_name == "tool_result":
-                    detail = data.get("summary") or data.get("error") or data.get("status")
-                    print(f"  [tool · {data.get('tool')} ({data.get('router_ms', 0)}ms)] {detail}")
-                elif event_name == "tool_approval_required":
-                    pending_approval = data
-                elif event_name == "token":
-                    sys.stdout.write(data.get("text", ""))
-                    sys.stdout.flush()
-                elif event_name == "error":
-                    print(f"\n[ERROR] {data.get('error')}")
-                    return
-                elif event_name == "done":
-                    done = data
+    status = _StatusLine()
+    first_token = False
+    t_start = time.perf_counter()
+    ttft_ms: float | None = None
+    token_chunks = 0
+
+    try:
+        status.start("Searching docs" if use_rag != "off" else "Thinking")
+        with client.stream("POST", f"{base_url}/chat", json=payload, timeout=180.0) as resp:
+            if resp.status_code >= 400:
+                status.clear()
+                print(f"[ERROR {resp.status_code}] {resp.read().decode('utf-8', errors='replace')}")
+                return
+            event_name = ""
+            for line in resp.iter_lines():
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data = json.loads(line[5:].strip())
+                    if event_name == "meta":
+                        meta = data
+                        status.set_label("Thinking")
+                    elif event_name == "tool_result":
+                        status.clear()
+                        detail = data.get("summary") or data.get("error") or data.get("status")
+                        fp = " fast" if data.get("fast_path") else ""
+                        print(f"\x1b[2m  [tool · {data.get('tool')}{fp} ({data.get('router_ms', 0)}ms)] {detail}\x1b[0m")
+                        status.start("Thinking")
+                    elif event_name == "tool_approval_required":
+                        pending_approval = data
+                    elif event_name == "token":
+                        if not first_token:
+                            status.clear()
+                            first_token = True
+                            ttft_ms = (time.perf_counter() - t_start) * 1000.0
+                        token_chunks += 1
+                        sys.stdout.write(data.get("text", ""))
+                        sys.stdout.flush()
+                    elif event_name == "error":
+                        status.clear()
+                        print(f"\n[ERROR] {data.get('error')}")
+                        return
+                    elif event_name == "done":
+                        done = data
+    except KeyboardInterrupt:
+        status.clear()
+        print("\n[Cancelled]")
+        return
+    finally:
+        status.clear()
+
     print()
     if pending_approval is not None:
         _handle_cli_approval(client, base_url, pending_approval)
     sources = meta.get("sources") or []
-    tok = meta.get("tokens") or {}
     if sources:
         labels = [
             f"{s['file_path'].split('\\')[-1].split('/')[-1]}"
             + (f"#p{s['page_number']}" if s.get("page_number") else "")
             for s in sources
         ]
-        print(f"  [sources · {meta.get('retrieval_mode')}] " + ", ".join(labels))
+        print(f"\x1b[2m  [sources] {', '.join(labels)}\x1b[0m")
+
+    total_s = done.get("total_s")
+    if total_s is None:
+        total_s = round(time.perf_counter() - t_start, 2)
+    eff_ttft_s = round(((done.get("ttft_ms") if done.get("ttft_ms") is not None else ttft_ms) or 0.0) / 1000.0, 2)
+    tok_s = done.get("gen_tok_s") or 0.0
+    tok_n = done.get("tokens_generated") or token_chunks
+    rag_flag = "on" if meta.get("rag_used") else "off"
+    cache_tag = " · cache" if done.get("cache_hit_hint") else ""
     trig = done.get("memory_trigger") or {}
-    hint = " | /consolidate recommended" if trig.get("should_consolidate") else ""
-    if tok:
-        r_info = f" router={meta.get('router_ms')}ms" if meta.get("router_triggered") else ""
-        print(
-            f"  [tokens: prompt={tok.get('total_prompt')} "
-            f"ctx={tok.get('retrieved')} mem={tok.get('memory')} "
-            f"hist={tok.get('history')} headroom={tok.get('generation_headroom')}{r_info}{hint}]"
-        )
+    hint = " · /consolidate ready" if trig.get("should_consolidate") else ""
+    print(
+        f"\x1b[2m  TTFT {eff_ttft_s:.2f}s · {tok_s:.1f} tok/s · {total_s:.1f}s total "
+        f"· RAG: {rag_flag} · {tok_n} tok{cache_tag}{hint}\x1b[0m"
+    )
 
 
 def repl(client: httpx.Client, base_url: str, session_id: str) -> None:
-    print("Mingyue (明月) CLI — 100% offline loopback session.")
+    rag_mode = "auto"
+    concise_mode = True
+    tools_mode = True
+    print("Mingyue (明月) v1.1.0 CLI — 100% offline loopback session.")
     print(
-        "Commands: /ingest <path>, /sync [dir], /sessions, /session <id>, "
-        "/session delete <id> [--memories], /memory, /memory delete <id>, "
-        "/consolidate [--force], /hygiene, /health, /tools, /tool <name> <json>, /exit\n"
+        "Commands: /rag auto|on|off, /concise on|off, /tools on|off, /stats, "
+        "/ingest <path>, /sync [dir], /sessions, /session <id>, /session delete <id>, "
+        "/memory, /memory delete <id>, /consolidate [--force], /hygiene, /health, /exit\n"
     )
     while True:
         try:
@@ -324,6 +435,30 @@ def repl(client: httpx.Client, base_url: str, session_id: str) -> None:
             break
         if line == "/health":
             cmd_health(client, base_url)
+        elif line == "/stats":
+            print(f"  rag={rag_mode} | concise={'on' if concise_mode else 'off'} | tools={'on' if tools_mode else 'off'} | session={session_id}")
+            cmd_health(client, base_url)
+        elif line.startswith("/rag "):
+            val = line[5:].strip().lower()
+            if val in {"auto", "on", "off"}:
+                rag_mode = val
+                print(f"  RAG mode set to: {rag_mode}")
+            else:
+                print("  Usage: /rag auto|on|off")
+        elif line.startswith("/concise "):
+            val = line[9:].strip().lower()
+            if val in {"on", "off"}:
+                concise_mode = val == "on"
+                print(f"  Concise mode: {'on' if concise_mode else 'off'}")
+            else:
+                print("  Usage: /concise on|off")
+        elif line.startswith("/tools "):
+            val = line[7:].strip().lower()
+            if val in {"on", "off"}:
+                tools_mode = val == "on"
+                print(f"  Tools: {'on' if tools_mode else 'off'}")
+            else:
+                print("  Usage: /tools on|off")
         elif line.startswith("/ingest "):
             cmd_ingest(client, base_url, line[8:].strip().strip('"'))
         elif line == "/sync" or line.startswith("/sync "):
@@ -364,7 +499,15 @@ def repl(client: httpx.Client, base_url: str, session_id: str) -> None:
             session_id = line[9:].strip() or "default"
             print(f"Switched session to '{session_id}'.")
         else:
-            cmd_chat(client, base_url, session_id, line)
+            cmd_chat(
+                client,
+                base_url,
+                session_id,
+                line,
+                use_rag=rag_mode,
+                concise=concise_mode,
+                use_tools=tools_mode,
+            )
         print()
 
 
@@ -373,13 +516,15 @@ def main() -> None:
     parser.add_argument("--url", default=DEFAULT_API_URL, help="Loopback server URL")
     parser.add_argument("--session", default="default", help="Session ID")
     parser.add_argument("--ask", help="Send a single chat prompt and exit")
+    parser.add_argument("--rag", choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--no-concise", action="store_true")
     parser.add_argument("--ingest", help="Ingest a local file and exit")
     parser.add_argument("--sync", nargs="?", const="", help="Incrementally sync a folder and exit")
     parser.add_argument("--memory", action="store_true", help="Show active memories and exit")
     parser.add_argument("--delete-memory", type=int, help="Delete memory item by integer ID")
     parser.add_argument("--sessions", action="store_true", help="List saved sessions and exit")
     parser.add_argument("--delete-session", help="Delete a session by ID and exit")
-    parser.add_argument("--delete-memories", action="store_true", help="Also delete session memories when using --delete-session")
+    parser.add_argument("--delete-memories", action="store_true")
     parser.add_argument("--hygiene", action="store_true", help="Run DB maintenance hygiene and exit")
     parser.add_argument("--consolidate", action="store_true", help="Trigger memory consolidation")
     parser.add_argument("--force", action="store_true", help="Force consolidation bypass")
@@ -390,6 +535,12 @@ def main() -> None:
     token = _load_api_token()
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     with httpx.Client(trust_env=False, timeout=180.0, headers=headers) as client:
+        if not _check_server_reachable(client, base_url):
+            raise SystemExit(
+                f"Cannot reach Mingyue at {base_url}.\n"
+                "Start the local stack first in another PowerShell window:\n"
+                "  .\\start_mingyue.ps1"
+            )
         if args.health:
             cmd_health(client, base_url)
         elif args.ingest:
@@ -403,18 +554,20 @@ def main() -> None:
         elif args.sessions:
             cmd_sessions(client, base_url)
         elif args.delete_session:
-            cmd_delete_session(
-                client,
-                base_url,
-                args.delete_session,
-                delete_memories=args.delete_memories,
-            )
+            cmd_delete_session(client, base_url, args.delete_session, delete_memories=args.delete_memories)
         elif args.hygiene:
             cmd_hygiene(client, base_url)
         elif args.consolidate:
             cmd_consolidate(client, base_url, args.session, args.force)
         elif args.ask:
-            cmd_chat(client, base_url, args.session, args.ask)
+            cmd_chat(
+                client,
+                base_url,
+                args.session,
+                args.ask,
+                use_rag=args.rag,
+                concise=not args.no_concise,
+            )
         else:
             repl(client, base_url, args.session)
 

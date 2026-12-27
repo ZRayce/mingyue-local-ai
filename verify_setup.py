@@ -24,7 +24,14 @@ from core.memory import (
     parse_consolidation_json,
     strip_rag_context_blocks,
 )
-from core.retrieval import HybridRetriever, build_safe_fts_query, reciprocal_rank_fusion
+from core.retrieval import (
+    HybridRetriever,
+    build_safe_fts_query,
+    has_relevant_hits,
+    reciprocal_rank_fusion,
+    should_use_rag_auto,
+)
+from core.inference import PromptBudgeter
 from core.tools import (
     is_unambiguous_diagnostics_request,
     parse_tool_route_json,
@@ -376,9 +383,11 @@ def run_checks() -> None:
         with TestClient(app, base_url="http://127.0.0.1:8000") as client:
             health_resp = client.get("/health")
             assert health_resp.status_code == 200
+            fav_resp = client.get("/favicon.ico")
+            assert fav_resp.status_code == 200 and "image/svg+xml" in fav_resp.headers["content-type"]
             hdata = health_resp.json()
             assert hdata["bind"] == "127.0.0.1:8000"
-            assert hdata["version"] == APP_VERSION == "1.0.0"
+            assert hdata["version"] == APP_VERSION == "1.1.0"
             assert hdata["security"]["enforced"] is True
             assert hdata["security"]["api_token_required"] is True
             assert hdata["database"]["journal_mode"] == "wal"
@@ -485,6 +494,59 @@ def run_checks() -> None:
             assert "LUNAR" not in strip_rag_context_blocks(
                 "Context excerpts:\n\n[1] source: doc.md\nLUNAR_RING_CHECKSUM_7F3A"
             )
+            # Stage 7: eco/balanced profile defaults
+            eco_cfg = Settings(performance_profile="eco", n_ctx=0, default_retrieval_top_k=0)
+            bal_cfg = Settings(performance_profile="balanced", n_ctx=0, default_retrieval_top_k=0)
+            assert eco_cfg.n_ctx == 2048 and eco_cfg.chat_max_tokens == 220 and eco_cfg.default_retrieval_top_k == 3
+            assert bal_cfg.n_ctx == 3072 and bal_cfg.chat_max_tokens == 420 and bal_cfg.default_retrieval_top_k == 4
+
+            # Stage 7: KV-cache-friendly prompt ordering (RAG excerpts placed at END after history)
+            budgeter = PromptBudgeter(eco_cfg)
+            prep = budgeter.build_messages(
+                user_message="What is the token?",
+                history=[
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Hi there."},
+                ],
+                memory_block="Facts:\n- [fact] os: Windows 11",
+                retrieved_block="[1] source: notes.md\nTOKEN_ABC",
+            )
+            assert prep.messages[0]["role"] == "system"
+            assert "Local Memory" in prep.messages[1]["content"]
+            assert prep.messages[2]["content"] == "Hello"
+            assert prep.messages[3]["content"] == "Hi there."
+            assert prep.messages[-1]["role"] == "user"
+            assert "TOKEN_ABC" in prep.messages[-1]["content"]
+            assert "Question: What is the token?" in prep.messages[-1]["content"]
+            # Verify prior prefix (msgs 0..3) is byte-identical when RAG changes
+            prep2 = budgeter.build_messages(
+                user_message="Another question?",
+                history=[
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Hi there."},
+                ],
+                memory_block="Facts:\n- [fact] os: Windows 11",
+                retrieved_block="[1] source: other.md\nDIFFERENT_EXCERPT",
+            )
+            assert prep.messages[:4] == prep2.messages[:4]
+
+            # Stage 7: Adaptive RAG gate
+            assert should_use_rag_auto("hi", 10)[0] is False
+            assert should_use_rag_auto("thanks!", 10)[0] is False
+            assert should_use_rag_auto("Remember I prefer concise bullet points", 10)[0] is False
+            assert should_use_rag_auto("anything", 0)[0] is False
+            assert should_use_rag_auto("What is LUNAR_RING_CHECKSUM_7F3A in the manual?", 10)[0] is True
+            print("[PASS] 5e. Profiles, KV-cache prefix ordering, & adaptive RAG gate OK.")
+
+            # Stage 7: ONNX idle auto-unload
+            emb_idle = EmbeddingService(Settings(embedder_idle_unload_s=0.05))
+            emb_idle._tokenizer = _StubTok()
+            emb_idle._session = _StubSess()
+            emb_idle._last_used_mono = 0.0
+            assert emb_idle.is_loaded is True
+            assert emb_idle.unload_if_idle(0.05) is True
+            assert emb_idle.is_loaded is False and emb_idle._idle_unloads == 1
+            print("[PASS] 5f. ONNX embedder idle auto-unload OK.")
             assert is_rag_trivia_fact(
                 ExtractedFact(memory_key="primary_integrity_token", content="LUNAR_RING_CHECKSUM_7F3A")
             ) is True
@@ -617,7 +679,46 @@ def run_checks() -> None:
                 headers=lauth,
             )
             assert force_resp.status_code == 503 and calls["n"] == 1
-        print("[PASS] 8. FastAPI v1.0.0, security, /sessions, DELETE, hygiene, fast-path, approval, & low-RAM deferral OK.")
+
+            # Stage 7: Verify stream_chat closes upstream httpx response immediately on cancel.
+            import asyncio as _asyncio
+            import httpx as _httpx
+            from core.inference import LlamaServerBackend
+
+            closed_flag = {"closed": False}
+
+            class _FakeStreamResp:
+                status_code = 200
+                async def aiter_lines(self):
+                    for i in range(100):
+                        yield f'data: {{"choices":[{{"delta":{{"content":"t{i}"}}}}]}}'
+                async def aclose(self):
+                    closed_flag["closed"] = True
+
+            class _FakeClient:
+                is_closed = False
+                def build_request(self, *_a, **_kw):
+                    return object()
+                async def send(self, *_a, **_kw):
+                    return _FakeStreamResp()
+
+            be = LlamaServerBackend(low_ram_cfg)
+            be._client = _FakeClient()  # type: ignore[assignment]
+
+            async def _test_cancel():
+                ev = _asyncio.Event()
+                seen = 0
+                gen = be.stream_chat([{"role": "user", "content": "hi"}], cancel_event=ev)
+                async for _tok in gen:
+                    seen += 1
+                    if seen == 2:
+                        ev.set()
+                        break
+                await gen.aclose()
+
+            _asyncio.run(_test_cancel())
+            assert closed_flag["closed"] is True
+        print("[PASS] 8. FastAPI v1.1.0, security, /sessions, DELETE, hygiene, fast-path, approval, low-RAM deferral, & cancel hook OK.")
 
     print("\nAll 8 offline verification checks passed cleanly!")
 

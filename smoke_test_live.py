@@ -149,10 +149,11 @@ def _run_assertions(session_id: str) -> None:
         with httpx.Client(trust_env=False, timeout=10.0) as anon:
             ui = anon.get(f"{API_BASE}/")
             assert ui.status_code == 200 and "nonce-" in ui.headers.get("content-security-policy", "")
+            assert anon.get(f"{API_BASE}/favicon.ico").status_code == 200
             assert anon.get(f"{API_BASE}/health", headers={"Host": "evil.example:8000"}).status_code == 403
             assert anon.get(f"{API_BASE}/memory").status_code == 401
         health = client.get(f"{API_BASE}/health").json()
-        assert health["version"] == "1.0.0", f"Expected v1.0.0, got {health.get('version')}"
+        assert health["version"] == "1.1.0", f"Expected v1.1.0, got {health.get('version')}"
         db_active = Path(health["database"]["path"]).resolve()
         assert db_active != PROD_DB.resolve(), (
             f"Refusing to run smoke test against production DB: {db_active}"
@@ -172,25 +173,48 @@ def _run_assertions(session_id: str) -> None:
             f"orphans={sr['orphans_pruned']} ({sr['duration_ms']} ms)"
         )
 
-        # 2. RAG Q&A (0ms router bypass) + personal preference + debounce cancellation
-        print("\n--- 2. RAG Extraction + Memory Separation + Debounce ---")
+        # 2. Adaptive RAG gate (greeting skip + doc hit) + memory separation + debounce
+        print("\n--- 2. Adaptive RAG + Extraction + Memory Separation + Debounce ---")
+        q_hi = stream_chat_request(
+            client,
+            {
+                "session_id": f"{session_id}_hi",
+                "message": "hi",
+                "use_rag": "auto",
+                "max_tokens": 30,
+                "stream": True,
+            },
+        )
+        assert q_hi["error"] is None, q_hi["error"]
+        assert q_hi["meta"]["rag_used"] is False
+        assert q_hi["meta"]["rag_skipped_reason"] == "conversational"
+        print(
+            f"  [PASS] 2.0 Adaptive RAG skipped greeting "
+            f"(TTFT={q_hi['done'].get('ttft_ms')}ms, total={q_hi['done'].get('total_s')}s, "
+            f"{q_hi['done'].get('gen_tok_s')} tok/s)"
+        )
+        client.delete(f"{API_BASE}/sessions/{session_id}_hi")
+
         q_rag = stream_chat_request(
             client,
             {
                 "session_id": session_id,
                 "message": "What is the primary integrity token and verification beacon code in the field manual?",
                 "top_k": 4,
+                "use_rag": "auto",
                 "max_tokens": 110,
                 "stream": True,
             },
         )
         assert q_rag["error"] is None, q_rag["error"]
         assert q_rag["meta"]["router_triggered"] is False
+        assert q_rag["meta"]["rag_used"] is True
         assert "LUNAR_RING_CHECKSUM_7F3A" in q_rag["text"]
         assert "PDF_BEACON_OMEGA_42" in q_rag["text"]
         print(
-            f"  [PASS] 2a. Blind extraction + 0ms router bypass "
-            f"(TTFT={q_rag['ttft_ms']}ms, {q_rag['tok_per_s']} tok/s)"
+            f"  [PASS] 2a. Adaptive RAG ON + blind extraction + 0ms router bypass "
+            f"(TTFT={q_rag['done'].get('ttft_ms')}ms, {q_rag['done'].get('gen_tok_s')} tok/s, "
+            f"cache_n={q_rag['done'].get('cache_n')})"
         )
 
         q_pref = stream_chat_request(
@@ -372,9 +396,13 @@ def main() -> None:
                 stderr=subprocess.STDOUT,
             )
             ready = False
-            for _ in range(75):
+            for _ in range(110):
                 if proc.poll() is not None:
-                    raise RuntimeError(f"start_mingyue.ps1 exited early ({proc.returncode})")
+                    lf.flush()
+                    tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+                    raise RuntimeError(
+                        f"start_mingyue.ps1 exited early ({proc.returncode}):\n" + "\n".join(tail)
+                    )
                 try:
                     r = httpx.get(f"{API_BASE}/health", timeout=2.0, trust_env=False)
                     if r.status_code == 200 and r.json().get("inference", {}).get("available"):
@@ -384,7 +412,11 @@ def main() -> None:
                     pass
                 time.sleep(1.0)
             if not ready:
-                raise RuntimeError("Timed out waiting for managed start_mingyue.ps1 /health")
+                lf.flush()
+                tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+                raise RuntimeError(
+                    "Timed out waiting for managed start_mingyue.ps1 /health:\n" + "\n".join(tail)
+                )
             _run_assertions(args.session)
             smoke_ok = True
     finally:

@@ -1,13 +1,15 @@
-# Mingyue (明月) `v1.0.0`
+# Mingyue (明月) `v1.1.0`
 
 **Quiet clarity in the dark.** Mingyue is a lightweight, privacy-first, **100% offline** local AI agent backend, terminal CLI, and zero-Node single-file Web UI engineered for **8 GB RAM Windows 11 laptops**.
+
+> Full measured architecture, ablations, threat model, and optimization write-up: **[docs/MINGYUE_TECHNICAL_PAPER.md](docs/MINGYUE_TECHNICAL_PAPER.md)**
 
 ---
 
 ## Design Pillars
 
 1. **Accurate** — Hybrid retrieval combining **SQLite FTS5 BM25** lexical search and **`sqlite-vec` cosine KNN** (`float[384]`) fused with **Reciprocal Rank Fusion** (`RRF_K=60`), minimal source-grounded prompt wrappers, verbatim identifier extraction, and grammar-constrained JSON decoding (`llama-server` `json_schema`) validated strictly by Pydantic.
-2. **Efficient (8 GB RAM)** — Single-file SQLite WAL database, lazy-loaded INT8 ONNX Runtime embeddings (`enable_cpu_mem_arena=False`, `enable_mem_pattern=False`, length-sorted `batch_size=6`), `llama-server.exe` with Flash Attention + `Q8_0` KV cache (`-fa on -ctk q8_0 -ctv q8_0 -c 3072 -np 1`), deterministic `0 ms` router pre-gate + fast-path diagnostics, debounced background consolidation (`max_tokens=280`), and low-RAM deferral guard (`450 MB` floor).
+2. **Efficient (8 GB RAM)** — Single-file SQLite WAL database, lazy-loaded INT8 ONNX Runtime embeddings (`enable_cpu_mem_arena=False`, `enable_mem_pattern=False`, length-sorted `batch_size=6`, **idle auto-unload after 180 s**), `llama-server.exe` `eco` profile (`-c 2048 -t 3 -b 256 -ub 128 -ngl 0 -fa on -ctk q8_0 -ctv q8_0 -np 1`, `BelowNormal` priority after model load), byte-stable KV-cache prefix ordering, **adaptive RAG gate (`auto`/`on`/`off`)**, deterministic `0 ms` router pre-gate + fast-path diagnostics, upstream stream cancellation (`< 0.8 s`), debounced background consolidation (`max_tokens=280`), and low-RAM deferral guard (`450 MB` floor).
 3. **Secure (Zero Cloud Leakage)** — Strict `127.0.0.1` loopback binding, enforced offline/no-telemetry environment flags (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `OLLAMA_NO_CLOUD=1`, `DO_NOT_TRACK=1`), process-wide outbound socket & DNS guard, `Host`/`Origin`/`Sec-Fetch-Site` anti-DNS-rebinding middleware, per-response CSP nonce, ephemeral Bearer token auth, pinned ONNX & GGUF SHA-256 digests, allowlisted tools with confirmation-gated file writes, Windows `icacls` user-only ACLs, and rotating local JSONL audit logging.
 
 ---
@@ -24,6 +26,9 @@ mingyue/
 ├── verify_setup.py                # 8-point offline regression suite (no GGUF/ONNX download required)
 ├── smoke_test_live.py             # Isolated live end-to-end test (uses data/_smoke_test.db)
 ├── bench_corpus.py                # Step 4A real-corpus stress test & Reranker Decision Gate
+├── bench_latency.py               # Stage 7 hardware, Vulkan, & quantization benchmark matrix
+├── docs/
+│   └── MINGYUE_TECHNICAL_PAPER.md # Full verified technical paper (Stages 1–7)
 ├── core/
 │   ├── security.py                # Loopback checks, outbound socket/DNS guard, ACLs, SHA-256 cache, AuditLogger
 │   ├── database.py                # SQLite WAL, FTS5 triggers, sqlite-vec vec0 tables, prune & hygiene
@@ -69,12 +74,13 @@ Measured on **11th Gen Intel Core i5-1135G7 (4C/8T), 7.78 GB RAM, Windows 11** w
 
 **Reranker Decision Gate:** `KEEP RERANKER OFF` (`Top-5 = 100.0% >= 85%`, `MRR = 0.925 >= 0.70`).
 
-### Live Inference & Latency Highlights (`-fa on -ctk q8_0 -ctv q8_0 -c 3072 -np 1`)
+### Live Inference & Latency Highlights (Stage 7 `bench_latency.py` & live smoke runs)
+- **`eco_cpu_2048` (`Q4_K_M`, `-t 3 -b 256 -ub 128 -ngl 0 -fa on -ctk/-ctv q8_0`):** Cold total **`8.91 s`**, Warm TTFT **`582.1 ms`** (**`4.94 s` total**, **`7.11 tok/s`**), cancel **`763.3 ms`**, swap Δ **`-335.4 MB`** (outperforms Intel Iris Xe Vulkan `-ngl 99` at `9,164.2 ms` warm TTFT / `2.53 tok/s`)
+- **Optional `qwen-1.5b-Q3_K_M-imatrix.gguf` (`786 MB`):** Cold total **`6.67 s`**, Warm TTFT **`629.5 ms`** (**`4.11 s` total**, **`7.19 tok/s`**), passed both blind extraction and strict JSON consolidation
 - **Prompt Eval:** `19.84 tok/s` (FP16 baseline) → **`75.3–81.7 tok/s`** (`-fa on`, `q8_0` KV)
-- **Generation:** `3.1–3.4 tok/s` → **`5.0–7.1 tok/s`** *(varies with host OS swap pressure)*
-- **Cold / Warm TTFT:** `24.49 s` → **`8.9 s`** / **`5.9–7.8 s`**
-- **Fast-path `system_diagnostics` routing:** `5279.98 ms` → **`0.08 ms`** (zero KV-cache eviction)
-- **Background consolidation (`max_tokens=280`):** `79.5 s` synchronous/uncapped → **`~34.5 s`** debounced non-blocking worker
+- **Fast-path `system_diagnostics` routing:** `5,279.98 ms` → **`0.08–0.86 ms`** (zero KV-cache eviction)
+- **Background consolidation (`max_tokens=280`):** `79.5 s` uncapped → **`~34.5–35.8 s`** under normal swap (`112.3 s` under heavy 4.37 GB OS swap)
+- **Web UI & CLI (`v1.1.0`):** UTF-8 terminal CLI with live status line, `Ctrl+C` stream cancel, `/rag auto|on|off`, `/concise on|off`, `/tools on|off`, `/stats`; zero-CDN Web UI with rAF-batched streaming, XSS-safe DOM-only Markdown rendering, Copy button, prompt history (`↑`/`↓`), idle-paused `/health` polling, and inline lunar SVG favicon.
 
 ---
 

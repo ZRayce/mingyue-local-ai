@@ -37,16 +37,17 @@ def apply_offline_env_guards() -> dict[str, str]:
 
 apply_offline_env_guards()
 
-APP_VERSION: str = "1.0.0"
+APP_VERSION: str = "1.1.0"
 BASE_DIR: Path = Path(__file__).resolve().parent
 
 SYSTEM_PROMPT: str = (
     "You are Mingyue (明月), a calm, razor-sharp, 100% offline local AI assistant. "
-    "Be concise and accurate. When numbered context excerpts are provided, "
-    "answer directly from them and cite their filename inline (e.g., [notes.md]). "
-    "Quote or report exact identifiers, codes, keys, and values verbatim whenever "
-    "they appear in an excerpt, even if the user names them in the question. "
-    "Only say information is not provided if it genuinely does not appear in any excerpt."
+    "Answer concisely and directly unless the user asks for deep detail. When numbered "
+    "context excerpts are provided, answer from them and cite their filename inline "
+    "(e.g., [notes.md]). Quote or report exact identifiers, codes, keys, and values "
+    "verbatim whenever they appear in an excerpt, even if the user names them in the "
+    "question. Only say information is not provided if it genuinely does not appear "
+    "in any excerpt."
 )
 
 ALLOWED_FILE_EXTENSIONS: frozenset[str] = frozenset(
@@ -163,6 +164,39 @@ def _parse_allowed_roots() -> tuple[Path, ...]:
     return tuple(roots) if roots else (BASE_DIR.resolve(),)
 
 
+def _parse_profile() -> Literal["eco", "balanced"]:
+    raw = _parse_str_env("MINGYUE_PROFILE", "eco", local_key="performance_profile").lower()
+    if raw not in {"eco", "balanced"}:
+        raise ValueError(
+            f"Unsupported MINGYUE_PROFILE={raw!r}. Expected 'eco' or 'balanced'."
+        )
+    return raw  # type: ignore[return-value]
+
+
+PROFILE_PRESETS: dict[str, dict[str, Any]] = {
+    "eco": {
+        "n_ctx": 2048,
+        "llama_threads": 3,
+        "chat_max_tokens": 220,
+        "rag_context_budget": 550,
+        "rag_top_k": 3,
+        "llama_process_priority": "BelowNormal",
+        "llama_batch_size": 256,
+        "llama_ubatch_size": 128,
+    },
+    "balanced": {
+        "n_ctx": 3072,
+        "llama_threads": 3,
+        "chat_max_tokens": 420,
+        "rag_context_budget": 950,
+        "rag_top_k": 4,
+        "llama_process_priority": "BelowNormal",
+        "llama_batch_size": 256,
+        "llama_ubatch_size": 128,
+    },
+}
+
+
 def _parse_backend() -> Literal["ollama", "llama_cpp", "llama_server"]:
     raw = _parse_str_env("MINGYUE_INFERENCE_BACKEND", "llama_server", local_key="inference_backend").lower()
     if raw not in {"ollama", "llama_cpp", "llama_server"}:
@@ -261,8 +295,18 @@ class Settings:
     # Static system prompt (kept immutable for KV-cache prefix reuse)
     system_prompt: str = SYSTEM_PROMPT
 
-    # Context window budget splits (scaled proportionally when n_ctx < 4096)
-    n_ctx: int = field(default_factory=lambda: _parse_int_env("MINGYUE_N_CTX", 3072, 512, local_key="n_ctx"))
+    # Performance profile (eco default for 8GB RAM laptops, or balanced)
+    performance_profile: Literal["eco", "balanced"] = field(default_factory=_parse_profile)
+    chat_max_tokens: int = 220
+    llama_process_priority: str = "BelowNormal"
+    llama_batch_size: int = 256
+    llama_ubatch_size: int = 128
+    llama_ngl: int = field(
+        default_factory=lambda: _parse_int_env("MINGYUE_LLAMA_NGL", 0, 0, local_key="llama_ngl")
+    )
+
+    # Context window budget splits (profile-aware; scaled proportionally if overridden)
+    n_ctx: int = field(default_factory=lambda: _parse_int_env("MINGYUE_N_CTX", 0, 0, local_key="n_ctx"))
     system_token_budget: int = 400
     memory_token_budget: int = 400
     retrieved_token_budget: int = 1200
@@ -289,6 +333,14 @@ class Settings:
         default_factory=lambda: _parse_int_env("MINGYUE_ONNX_THREADS", 2)
     )
     onnx_inter_op_threads: int = 1
+    embedder_idle_unload_s: float = field(
+        default_factory=lambda: max(
+            0.0,
+            _parse_float_env(
+                "MINGYUE_EMBEDDER_IDLE_UNLOAD_S", 180.0, local_key="embedder_idle_unload_s"
+            ),
+        )
+    )
     enable_reranker: bool = field(
         default_factory=lambda: _parse_bool_env("MINGYUE_ENABLE_RERANKER", True)
     )
@@ -298,7 +350,8 @@ class Settings:
     vec_top_k: int = 20
     rrf_k: int = 60
     rerank_candidates: int = 20
-    default_retrieval_top_k: int = 5
+    default_retrieval_top_k: int = 0
+    rag_min_vec_similarity: float = 0.38
 
     # Local inference backend
     inference_backend: Literal["ollama", "llama_cpp", "llama_server"] = field(
@@ -328,7 +381,7 @@ class Settings:
         default_factory=lambda: os.environ.get("MINGYUE_OLLAMA_KEEP_ALIVE", "5m").strip()
     )
     llama_cpp_threads: int = field(
-        default_factory=lambda: _parse_int_env("MINGYUE_LLAMA_THREADS", 4)
+        default_factory=lambda: _parse_int_env("MINGYUE_LLAMA_THREADS", 3, local_key="llama_threads")
     )
     llama_cpp_n_gpu_layers: int = field(
         default_factory=lambda: _parse_int_env("MINGYUE_LLAMA_GPU_LAYERS", 0, minimum=0)
@@ -407,6 +460,18 @@ class Settings:
     def __post_init__(self) -> None:
         if self.host != "127.0.0.1":
             raise ValueError(f"Mingyue must bind strictly to 127.0.0.1, got {self.host!r}")
+        # Apply eco/balanced profile defaults unless explicitly overridden.
+        preset = PROFILE_PRESETS.get(self.performance_profile, PROFILE_PRESETS["eco"])
+        if self.n_ctx <= 0:
+            object.__setattr__(self, "n_ctx", int(preset["n_ctx"]))
+        if self.default_retrieval_top_k <= 0:
+            object.__setattr__(self, "default_retrieval_top_k", int(preset["rag_top_k"]))
+        object.__setattr__(self, "chat_max_tokens", int(preset["chat_max_tokens"]))
+        object.__setattr__(self, "llama_process_priority", str(preset["llama_process_priority"]))
+        object.__setattr__(self, "llama_batch_size", int(preset["llama_batch_size"]))
+        object.__setattr__(self, "llama_ubatch_size", int(preset["llama_ubatch_size"]))
+        if self.retrieved_token_budget == 1200:
+            object.__setattr__(self, "retrieved_token_budget", int(preset["rag_context_budget"]))
         # Support overriding the active GGUF SHA-256 via env var or data/mingyue.local.json.
         gguf_hash_override = _parse_str_env("MINGYUE_LLM_GGUF_SHA256", "", local_key="gguf_sha256")
         if gguf_hash_override:

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -91,6 +93,8 @@ class EmbeddingService:
         self._tokenizer_path: Path | None = None
         self._load_error: str | None = None
         self._missing_logged = False
+        self._last_used_mono: float = 0.0
+        self._idle_unloads: int = 0
 
     @property
     def dimension(self) -> int:
@@ -106,6 +110,8 @@ class EmbeddingService:
         return {
             "available": files_present and self._load_error is None,
             "loaded": self.is_loaded,
+            "idle_unload_s": self._settings.embedder_idle_unload_s,
+            "idle_unloads": self._idle_unloads,
             "model_dir": str(self._settings.embedding_model_dir),
             "model_file": str(onnx_path) if onnx_path else None,
             "tokenizer_file": str(tok_path) if tok_path else None,
@@ -178,6 +184,7 @@ class EmbeddingService:
                 self._model_path = onnx_path
                 self._tokenizer_path = tok_path
                 self._load_error = None
+                self._last_used_mono = time.monotonic()
                 logger.info(
                     "Loaded ONNX embedding model %s (inputs=%s, threads=%d).",
                     onnx_path.name,
@@ -247,6 +254,7 @@ class EmbeddingService:
         result = np.empty((n, self._settings.embedding_dim), dtype=np.float32)
 
         with self._lock:
+            self._last_used_mono = time.monotonic()
             for start in range(0, n, batch_size):
                 batch_indices = order[start : start + batch_size]
                 batch_texts = [texts[idx] if texts[idx] else " " for idx in batch_indices]
@@ -287,12 +295,31 @@ class EmbeddingService:
             return None
         return [serialize_vector(row) for row in matrix]
 
+    def unload_if_idle(self, idle_seconds: float | None = None) -> bool:
+        """Release ONNX session & tokenizer if idle beyond idle_seconds."""
+        limit = self._settings.embedder_idle_unload_s if idle_seconds is None else idle_seconds
+        if limit <= 0:
+            return False
+        with self._lock:
+            if not self.is_loaded:
+                return False
+            if (time.monotonic() - self._last_used_mono) < limit:
+                return False
+            self._session = None
+            self._tokenizer = None
+            self._input_names = frozenset()
+            self._idle_unloads += 1
+        gc.collect()
+        logger.info("Idle-unloaded ONNX embedding session (returning RAM to OS).")
+        return True
+
     def unload(self) -> None:
         """Release ONNX session and tokenizer memory."""
         with self._lock:
             self._session = None
             self._tokenizer = None
             self._input_names = frozenset()
+        gc.collect()
 
 
 class RerankerService:
@@ -306,6 +333,8 @@ class RerankerService:
         self._input_names: frozenset[str] = frozenset()
         self._load_error: str | None = None
         self._missing_logged = False
+        self._last_used_mono: float = 0.0
+        self._idle_unloads: int = 0
 
     @property
     def is_loaded(self) -> bool:

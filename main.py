@@ -10,7 +10,7 @@ import logging
 import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -28,7 +28,13 @@ from core.inference import (
 )
 from core.ingestion import IngestionService
 from core.memory import MemoryManager
-from core.retrieval import HybridRetriever, RetrievedChunk, pack_context_chunks
+from core.retrieval import (
+    HybridRetriever,
+    RetrievedChunk,
+    has_relevant_hits,
+    pack_context_chunks,
+    should_use_rag_auto,
+)
 from core.tools import (
     TOOL_CATALOG,
     ApprovalStore,
@@ -89,6 +95,7 @@ class AppRuntime:
     bg_deferred_low_ram_count: int = 0
     bg_deferral_streak: dict[str, int] = field(default_factory=dict)
     bg_worker_task: asyncio.Task[None] | None = None
+    embedder_reaper_task: asyncio.Task[None] | None = None
     bg_status: dict[str, Any] = field(default_factory=dict)
 
 
@@ -116,8 +123,9 @@ class IngestResponse(BaseModel):
 class ChatRequest(BaseModel):
     session_id: str = Field(default="default", min_length=1, max_length=128)
     message: str = Field(..., min_length=1, max_length=8000)
-    top_k: int = Field(default=5, ge=0, le=20)
-    use_rag: bool = Field(default=True)
+    top_k: int | None = Field(default=None, ge=0, le=20)
+    use_rag: Literal["auto", "on", "off"] | bool = Field(default="auto")
+    concise: bool = Field(default=True)
     use_tools: bool = Field(default=True)
     use_reranker: bool = Field(default=True)
     stream: bool = Field(default=True)
@@ -338,6 +346,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rt.bg_debounce_tasks[session_id] = asyncio.create_task(_delayed_enqueue())
         return True
 
+    async def _embedder_idle_reaper(rt: AppRuntime) -> None:
+        while True:
+            await asyncio.sleep(15.0)
+            if rt.settings.embedder_idle_unload_s > 0:
+                await asyncio.to_thread(rt.embeddings.unload_if_idle)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         enforce_offline_environment()
@@ -419,6 +433,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bg_status={"state": "idle"},
         )
         rt.bg_worker_task = asyncio.create_task(_background_consolidation_worker(rt))
+        rt.embedder_reaper_task = asyncio.create_task(_embedder_idle_reaper(rt))
         app.state.runtime = rt
         audit.log(
             "server",
@@ -445,6 +460,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except asyncio.CancelledError:
                     pass
             rt.bg_debounce_tasks.clear()
+            if rt.embedder_reaper_task is not None:
+                rt.embedder_reaper_task.cancel()
+                try:
+                    await rt.embedder_reaper_task
+                except asyncio.CancelledError:
+                    pass
             if rt.bg_worker_task is not None:
                 rt.bg_worker_task.cancel()
                 try:
@@ -505,7 +526,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.require_api_token
             and rt_opt is not None
             and rt_opt.api_token
-            and path not in {"/", "/health"}
+            and path not in {"/", "/health", "/favicon.ico"}
         ):
             auth_hdr = request.headers.get("authorization", "")
             expected = f"Bearer {rt_opt.api_token}"
@@ -552,6 +573,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         html = html.replace("__MINGYUE_NONCE__", nonce).replace("__MINGYUE_TOKEN__", token_value)
         return HTMLResponse(content=html, media_type="text/html; charset=utf-8")
 
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="8" fill="#080c16"/>'
+            '<path d="M20.5 7.5a9.5 9.5 0 1 0 0 17 7.2 7.2 0 0 1 0-17Z" fill="#dfcfa2"/>'
+            "</svg>"
+        )
+        return Response(content=svg, media_type="image/svg+xml")
+
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
         rt = _rt(request)
@@ -587,7 +618,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "status": rt.bg_status,
             },
             "token_budgets": {
+                "profile": rt.settings.performance_profile,
                 "n_ctx": rt.settings.n_ctx,
+                "chat_max_tokens": rt.settings.chat_max_tokens,
+                "rag_top_k": rt.settings.default_retrieval_top_k,
                 "system": rt.settings.system_token_budget,
                 "memory": rt.settings.memory_token_budget,
                 "retrieved": rt.settings.retrieved_token_budget,
@@ -800,21 +834,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                     short_circuit_text = f"Blocked write_markdown_note request: {exc}"
 
+        # Adaptive RAG gate: auto | on | off (also accepts legacy bool true/false)
+        if isinstance(body.use_rag, bool):
+            rag_mode_req = "on" if body.use_rag else "off"
+        else:
+            rag_mode_req = body.use_rag
+        effective_top_k = (
+            rt.settings.default_retrieval_top_k if body.top_k is None else body.top_k
+        )
         retrieval_mode = "disabled"
+        rag_used = False
+        rag_ms = 0.0
+        rag_skipped_reason = ""
         packed_sources: list[RetrievedChunk] = []
         retrieved_block = ""
-        if short_circuit_text is None and body.use_rag and body.top_k > 0:
-            retrieval = await asyncio.to_thread(
-                rt.retriever.retrieve,
-                body.message,
-                top_k=body.top_k,
-                use_reranker=body.use_reranker,
-            )
-            retrieval_mode = retrieval.mode
-            retrieved_block, packed_sources = pack_context_chunks(
-                retrieval.chunks,
-                max_tokens=rt.settings.retrieved_token_budget,
-            )
+
+        if short_circuit_text is None and rag_mode_req != "off" and effective_top_k > 0:
+            run_rag = True
+            if rag_mode_req == "auto":
+                total_chunks = int(
+                    rt.database.get_connection().execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
+                )
+                run_rag, rag_skipped_reason = should_use_rag_auto(body.message, total_chunks)
+            if run_rag:
+                t_rag = asyncio.get_running_loop().time()
+                retrieval = await asyncio.to_thread(
+                    rt.retriever.retrieve,
+                    body.message,
+                    top_k=effective_top_k,
+                    use_reranker=body.use_reranker,
+                )
+                rag_ms = round((asyncio.get_running_loop().time() - t_rag) * 1000.0, 2)
+                if rag_mode_req == "auto" and not has_relevant_hits(
+                    retrieval, min_vec_similarity=rt.settings.rag_min_vec_similarity
+                ):
+                    retrieval_mode = "skipped_low_relevance"
+                    rag_skipped_reason = "below_relevance_floor"
+                elif retrieval.chunks:
+                    retrieval_mode = retrieval.mode
+                    retrieved_block, packed_sources = pack_context_chunks(
+                        retrieval.chunks,
+                        max_tokens=rt.settings.retrieved_token_budget,
+                    )
+                    rag_used = len(packed_sources) > 0
+                else:
+                    retrieval_mode = "empty"
+                    rag_skipped_reason = "no_hits"
+            else:
+                retrieval_mode = f"skipped_{rag_skipped_reason}"
+        elif rag_mode_req == "off":
+            rag_skipped_reason = "disabled_by_user"
 
         combined_context = "\n\n".join(
             part for part in (tool_context_block, retrieved_block) if part
@@ -837,7 +906,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         meta_payload = {
             "session_id": body.session_id,
+            "profile": rt.settings.performance_profile,
             "retrieval_mode": retrieval_mode,
+            "rag_mode": rag_mode_req,
+            "rag_used": rag_used,
+            "rag_ms": rag_ms,
+            "rag_skipped_reason": rag_skipped_reason,
             "router_triggered": router_triggered,
             "router_ms": router_ms,
             "sources": [_serialize_chunk_meta(c) for c in packed_sources],
@@ -852,9 +926,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "generation_headroom": prepared.generation_headroom,
             },
         }
-        max_tokens = body.max_tokens or prepared.generation_headroom
+        if body.max_tokens is not None:
+            max_tokens = min(body.max_tokens, prepared.generation_headroom)
+        elif body.concise:
+            max_tokens = min(rt.settings.chat_max_tokens, prepared.generation_headroom)
+        else:
+            max_tokens = prepared.generation_headroom
 
         if not body.stream:
+            timings: dict[str, object] = {}
+            t_gen0 = asyncio.get_running_loop().time()
+            ttft_ms: float | None = None
             if short_circuit_text is not None:
                 answer = short_circuit_text
             else:
@@ -867,7 +949,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             prepared.messages,
                             max_tokens=max_tokens,
                             temperature=body.temperature,
+                            timings_out=timings,
                         ):
+                            if ttft_ms is None:
+                                ttft_ms = round((asyncio.get_running_loop().time() - t_gen0) * 1000.0, 1)
                             chunks.append(token)
                 except InferenceUnavailableError as exc:
                     return JSONResponse(
@@ -912,7 +997,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def event_stream() -> AsyncIterator[str]:
             cancel_event = asyncio.Event()
+            timings: dict[str, object] = {}
             collected: list[str] = []
+            t_stream0 = asyncio.get_running_loop().time()
+            ttft_ms: float | None = None
             yield _format_sse("meta", meta_payload)
             if tool_event_payload is not None:
                 yield _format_sse("tool_result", tool_event_payload)
@@ -920,19 +1008,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 yield _format_sse("tool_approval_required", approval_payload)
 
             if short_circuit_text is not None:
+                ttft_ms = 0.0
                 collected.append(short_circuit_text)
                 yield _format_sse("token", {"text": short_circuit_text})
             else:
                 rt.active_chats += 1
                 rt.chat_idle_event.clear()
+                gen = rt.inference.stream_chat(
+                    prepared.messages,
+                    max_tokens=max_tokens,
+                    temperature=body.temperature,
+                    cancel_event=cancel_event,
+                    timings_out=timings,
+                )
                 try:
                     async with rt.inference_lock:
-                        async for token in rt.inference.stream_chat(
-                            prepared.messages,
-                            max_tokens=max_tokens,
-                            temperature=body.temperature,
-                            cancel_event=cancel_event,
-                        ):
+                        async for token in gen:
                             if await request.is_disconnected():
                                 cancel_event.set()
                                 rt.audit.log(
@@ -942,6 +1033,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     details={"session_id": body.session_id},
                                 )
                                 return
+                            if ttft_ms is None:
+                                ttft_ms = round((asyncio.get_running_loop().time() - t_stream0) * 1000.0, 1)
                             collected.append(token)
                             yield _format_sse("token", {"text": token})
                 except InferenceUnavailableError as exc:
@@ -957,11 +1050,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     cancel_event.set()
                     raise
                 finally:
+                    cancel_event.set()
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
                     rt.active_chats = max(0, rt.active_chats - 1)
                     if rt.active_chats == 0:
                         rt.chat_idle_event.set()
 
             full_answer = "".join(collected)
+            total_s = round(asyncio.get_running_loop().time() - t_stream0, 2)
+            pred_n = int(timings.get("predicted_n") or len(collected))
+            pred_ms = float(timings.get("predicted_ms") or 0.0)
+            prompt_eval_ms = round(float(timings.get("prompt_ms") or 0.0), 1)
+            cache_n = int(timings.get("cache_n") or 0)
+            gen_tok_s = (
+                round(pred_n / (pred_ms / 1000.0), 2)
+                if pred_ms > 0
+                else round(
+                    len(collected) / max(0.01, total_s - ((ttft_ms or 0.0) / 1000.0)),
+                    2,
+                )
+            )
             if full_answer.strip():
                 await asyncio.to_thread(
                     rt.memory.append_turn,
@@ -981,6 +1092,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "session_id": body.session_id,
                     "characters": len(full_answer),
+                    "ttft_ms": ttft_ms,
+                    "prompt_eval_ms": prompt_eval_ms,
+                    "gen_tok_s": gen_tok_s,
+                    "tokens_generated": pred_n,
+                    "total_s": total_s,
+                    "cache_n": cache_n,
+                    "cache_hit_hint": cache_n > 0,
+                    "rag_used": rag_used,
                     "memory_trigger": {
                         "should_consolidate": trigger.should_consolidate,
                         "reason": trigger.reason,
